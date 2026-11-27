@@ -68,7 +68,7 @@ function renderSettingsTab(){
     <div class="settings-section-title">투자 금액</div>
     <div class="settings-grid">
       <div class="field"><div class="field-label">초기 투자금 (만원)</div>
-        <input class="field-input" type="number" id="s-init" value="${s.initialAmount}" min="100" step="100" oninput="state.settings.initialAmount=+this.value||1000">
+        <input class="field-input" type="number" id="s-init" value="${s.initialAmount}" min="0" step="100" oninput="state.settings.initialAmount=Math.max(0,+this.value||0)">
       </div>
       <div class="field"><div class="field-label">납입 시점</div>
         <select class="field-select" id="s-timing" onchange="state.settings.additionTiming=this.value">
@@ -341,6 +341,7 @@ async function doRunBacktest(){
   // Validate
   const s = state.settings;
   if(s.startYear >= s.endYear){ alert('종료 연도는 시작 연도보다 커야 합니다.'); openModal(); return; }
+  if(!(s.initialAmount > 0) && !(s.annualAddition > 0)){ alert('초기 투자금과 납입금액 중 하나 이상을 입력하세요.'); openModal(); return; }
 
   // Collect active portfolios
   const activePorts = state.portfolios.map((p,pi)=>{
@@ -441,11 +442,19 @@ function renderResults(results, ports, warnings, settings){
   const warnHTML = warnings.map(w=>`<div class="note-banner">⚠ ${w}</div>`).join('');
 
   // ── 1. Performance summary ──────────────────────────────────
+  const hasFlows = settings.annualAddition > 0;
+  const signed = v => `<span class="${v>=0?'positive':'negative'}">${pct(v)}</span>`;
   const rows1 = [
-    ['초기 투자금', i=>manwon(results[i].iv)],
+    ['초기 투자금', i=>manwon(results[i].initKRW)],
+    ...(hasFlows ? [['총 납입원금', i=>manwon(results[i].invested)]] : []),
     ['최종 자산',   i=>manwon(results[i].fv)],
-    ['총 수익률',   i=>`<span class="${results[i].totalReturn>=0?'positive':'negative'}">${pct(results[i].totalReturn)}</span>`],
-    ['CAGR',        i=>`<span class="${results[i].cagr>=0?'positive':'negative'}">${pct(results[i].cagr)}</span>`],
+    ...(hasFlows ? [
+      ['평가손익',        i=>{ const g=results[i].fv-results[i].invested; return `<span class="${g>=0?'positive':'negative'}">${g>=0?'+':'-'}${manwon(Math.abs(g))}</span>`; }],
+      ['원금 대비 수익률', i=>signed((results[i].fv/results[i].invested-1)*100)],
+      ['IRR (금액가중)',   i=>results[i].irr==null?'—':signed(results[i].irr)],
+    ] : []),
+    [hasFlows?'총 수익률 (TWR)':'총 수익률', i=>signed(results[i].totalReturn)],
+    [hasFlows?'CAGR (TWR)':'CAGR',          i=>signed(results[i].cagr)],
     ['표준편차',       i=>results[i].annualVol.toFixed(2)+'%'],
     ['최대 낙폭(MDD)',i=>`<span class="negative">-${(results[i].mdd*100).toFixed(2)}%</span>${results[i].mddEnd?` <small style="color:var(--text3)">(${fmtDate(results[i].mddEnd)})</small>`:''}` ],
     ['샤프지수',    i=>results[i].sharpe.toFixed(2)],
@@ -547,16 +556,9 @@ function renderResults(results, ports, warnings, settings){
     if(!r || r.assets.length < 2) return '';
     const labels = r.assets.map(a=>ASSET_DEF[a.id]?.name?.slice(0,8)||a.id);
     // Build monthly return series per asset
-    const retSeries = r.assets.map((a,ai)=>{
-      const vals = r.monthlyValues.map(m=>m.assetVals[ai]);
-      const rets = [];
-      for(let i=1;i<vals.length;i++){
-        rets.push(vals[i-1]>0 && vals[i]>0
-          ? (vals[i]-vals[i-1])/vals[i-1]
-          : null);  // 누락·미상장 구간은 null로 마킹
-      }
-      return rets;
-    });
+    // 자산 자체 수익률 사용 — 보유금액 변화는 납입·리밸런싱이 섞여 상관계수를 왜곡함
+    // 누락·미상장 구간은 null (pearsonCorr에서 제외)
+    const retSeries = r.assets.map((a,ai)=>r.monthlyValues.slice(1).map(m=>m.assetRets[ai]));
     let hRows = `<tr><th></th>${labels.map(l=>`<th><span class="hm-col-hdr">${escHtml(l)}</span></th>`).join('')}</tr>`;
     labels.forEach((l,i)=>{
       hRows += `<tr><th>${escHtml(l)}</th>`;
@@ -606,6 +608,7 @@ function renderResults(results, ports, warnings, settings){
 
     <div class="section-card">
       <div class="section-title">② 성과 요약</div>
+      ${hasFlows?`<div class="section-sub">수익률·위험 지표는 납입금 효과를 제외한 <b>시간가중수익률(TWR)</b> 기준입니다. 납입 시점까지 반영한 실제 체감 수익률은 IRR을 참고하세요.</div>`:''}
       <div style="overflow-x:auto"><table class="perf-table" style="min-width:${perfMinW}px">
         <thead><tr><th style="width:${labelPct}%">지표</th>${thCols}</tr></thead>
         <tbody>${perfRows}</tbody>
@@ -762,10 +765,23 @@ function buildCharts(results, ports, sortedMonths, settings){
     };
   }).filter(Boolean);
 
+  // 납입이 있으면 포트폴리오별 누적 납입원금선(점선) 추가
+  const hasFlows = settings.annualAddition > 0;
+  const principalDatasets = !hasFlows ? [] : results.map((r,pi)=>{
+    if(!r) return null;
+    const valMap = {};
+    r.monthlyValues.forEach(p=>{ valMap[`${p.y}-${p.m}`]=p.invested/10000; });
+    return {
+      label: `${ports[pi].name} 원금`, isPrincipal:true,
+      data: sortedMonths.map(k=>valMap[k]??null),
+      borderColor: P_COLORS[pi], borderWidth:1.2, borderDash:[4,4], pointRadius:0, tension:0, stepped:true, fill:false, spanGaps:false,
+    };
+  }).filter(Boolean);
+
   const growthCtx = document.getElementById('growthChart');
   if(growthCtx){
     const c = new Chart(growthCtx, {
-      type:'line', data:{labels:sortedMonths, datasets:growthDatasets},
+      type:'line', data:{labels:sortedMonths, datasets:[...growthDatasets, ...principalDatasets]},
       options:{...chartDefaults,
         scales:{
           x:{ticks:{color:tc,font:{size:10,family:'IBM Plex Mono'},autoSkip:true,maxTicksLimit:8,maxRotation:0,callback:val=>{const k=sortedMonths[val];return k?k.split('-')[0]:null;}},grid:{color:gc}},
@@ -783,7 +799,8 @@ function buildCharts(results, ports, sortedMonths, settings){
     if(leg){
       if(growthDatasets.length > 1) leg.style.flexDirection = 'column';
       leg.innerHTML = growthDatasets.map(d=>`
-        <span class="legend-item"><span class="legend-dot" style="background:${d.borderColor}"></span>${escHtml(d.label)}</span>`).join('');
+        <span class="legend-item"><span class="legend-dot" style="background:${d.borderColor}"></span>${escHtml(d.label)}</span>`).join('')
+        + (hasFlows ? `<span class="legend-item" style="color:var(--text3)">┄ 점선: 누적 납입원금</span>` : '');
     }
   }
 
@@ -829,10 +846,11 @@ function buildCharts(results, ports, sortedMonths, settings){
   if(ddCtx){
     const ddDatasets = results.map((r,pi)=>{
       if(!r) return null;
-      let peak = r.monthlyValues[0].value;
+      // TWR 지수 기준 — 하락 중 납입이 낙폭을 가리지 않도록
+      let peak = r.monthlyValues[0].idx;
       const ddVals = r.monthlyValues.map(p=>{
-        if(p.value>peak) peak=p.value;
-        return -((peak-p.value)/peak*100);
+        if(p.idx>peak) peak=p.idx;
+        return -((peak-p.idx)/peak*100);
       });
       const valMap = {};
       r.monthlyValues.forEach((p,i)=>{ valMap[`${p.y}-${p.m}`]=ddVals[i]; });

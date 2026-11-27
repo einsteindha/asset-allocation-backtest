@@ -63,69 +63,80 @@ function runEngine(portfolioRows, assetDataMap, fxMap, settings){
     return false;
   };
 
-  months.forEach(({y,m}, mi) => {
-    // Additional contribution by timing
-    if(initialized && addKRW > 0){
-      const addThisMonth =
-        additionTiming === 'monthly'             ? addKRW :
-        additionTiming === 'end'   && m === 12   ? addKRW :
-        additionTiming === 'start' && m === 1    ? addKRW : 0;
-      if(addThisMonth > 0){
-        assets.forEach(a => {
-          const add = addThisMonth * a.w;
-          if(a.data.isReturn){
-            holdings[a.id] = (holdings[a.id]||0) + add;
-          } else {
-            const p = getPrice(a, y, m);
-            if(p) holdings[a.id] = (holdings[a.id]||0) + add/p;
-          }
-        });
-      }
-    }
+  // 이번 달 정기 납입액 (납입 시점 설정 기준)
+  const scheduledAdd = m =>
+    addKRW <= 0                  ? 0 :
+    additionTiming === 'monthly' ? addKRW :
+    additionTiming === 'end'     ? (m === 12 ? addKRW : 0) :
+                                   (m === 1  ? addKRW : 0);
 
-    // Apply monthly return for return-based assets
-    if(initialized){
-      assets.forEach(a => {
-        if(!a.data.isReturn) return;
-        const ret = getReturn(a, y, m);
-        if(ret !== null && holdings[a.id] != null){
-          holdings[a.id] *= (1 + ret);
-        }
-      });
+  // 자금 투입: 이번 달 데이터 있는 자산에 목표비중대로 배분 (없으면 직전 가격 기준 자산으로 대체)
+  // 반환값 = 실제 투입된 금액 (투입처가 없으면 0 → 원금에도 미반영, 자금 소실 방지)
+  const invest = (amount, avail, y, m) => {
+    let elig = avail;
+    let w = assets.reduce((s,a,i)=>elig[i]?s+a.w:s,0);
+    if(w <= 0){
+      elig = assets.map(a => a.data.isReturn ? holdings[a.id] != null : !!lastPrice[a.id]);
+      w = assets.reduce((s,a,i)=>elig[i]?s+a.w:s,0);
     }
+    if(w <= 0) return 0;
+    assets.forEach((a,i) => {
+      if(!elig[i]) return;
+      const amt = amount * (a.w / w);
+      if(a.data.isReturn){
+        holdings[a.id] = (holdings[a.id]||0) + amt;
+      } else {
+        const p = getPrice(a, y, m) ?? lastPrice[a.id];
+        holdings[a.id] = (holdings[a.id]||0) + amt / p;
+      }
+    });
+    return amount;
+  };
+
+  const prevRawPrice = {}; // 직전 달 실제 가격 (상관계수용 자산 수익률 계산, carry-forward 없음)
+  let invested = 0;        // 누적 납입원금
+  let prevVal  = 0;        // 직전 달 평가액
+  let twr      = 1;        // 시간가중수익률 지수 (납입 효과 제거)
+
+  months.forEach(({y,m}, mi) => {
+    // 이번 달 자산별 데이터 (가격 자산 = KRW 가격, 수익률 자산 = 월 수익률)
+    const cur   = assets.map(a => a.data.isReturn ? getReturn(a, y, m) : getPrice(a, y, m));
+    const avail = cur.map(v => v !== null);
+
+    // 자산 자체의 월 수익률 — 리밸런싱·납입과 무관 (상관계수용)
+    const assetRets = assets.map((a,i) => {
+      if(a.data.isReturn) return cur[i];
+      const pp = prevRawPrice[a.id];
+      return (cur[i] !== null && pp) ? cur[i] / pp - 1 : null;
+    });
 
     // Update carry-forward prices
-    assets.forEach(a => {
-      if(!a.data.isReturn){ const p = getPrice(a,y,m); if(p!=null) lastPrice[a.id]=p; }
+    assets.forEach((a,i) => {
+      if(a.data.isReturn) return;
+      prevRawPrice[a.id] = cur[i];
+      if(cur[i] !== null) lastPrice[a.id] = cur[i];
     });
 
-    // Check which assets have data this month
-    const avail = assets.map(a => {
-      if(a.data.isReturn) return getReturn(a, y, m) !== null;
-      return getPrice(a, y, m) !== null;
-    });
-
-    // Before initialization skip entirely if no asset has data; after init always proceed
-    if(!initialized && !avail.some(Boolean)) return;
-
-    // Initialize
+    let flow = 0;
     let justInitialized = false;
     if(!initialized){
+      // 데이터가 있고 투입할 돈(초기금 + 이번 달 납입)이 생기는 첫 달에 시작
+      const money = initKRW + scheduledAdd(m);
+      if(!avail.some(Boolean) || money <= 0) return;
       initialized = true;
       justInitialized = true;
       firstDate = {y,m};
-      const availW = assets.reduce((s,a,i)=>avail[i]?s+a.w:s,0);
+      flow = invest(money, avail, y, m);
+    } else {
+      // Apply monthly return for return-based assets
       assets.forEach((a,i) => {
-        if(!avail[i]) return;
-        const alloc = initKRW * (a.w / availW);
-        if(a.data.isReturn){
-          holdings[a.id] = alloc;
-        } else {
-          const p = getPrice(a, y, m);
-          if(p) holdings[a.id] = alloc / p;
-        }
+        if(a.data.isReturn && cur[i] !== null && holdings[a.id] != null) holdings[a.id] *= (1 + cur[i]);
       });
+      // 정기 납입 — 월말 가격으로 매수 (해당 월 수익은 받지 않음)
+      const add = scheduledAdd(m);
+      if(add > 0) flow = invest(add, avail, y, m);
     }
+    invested += flow;
 
     // Compute total portfolio value (use carry-forward price when current month has no data)
     const assetVals = assets.map((a,i) => {
@@ -135,7 +146,12 @@ function runEngine(portfolioRows, assetDataMap, fxMap, settings){
       return p ? holdings[a.id] * p : 0;
     });
     const total = assetVals.reduce((s,v)=>s+v,0);
-    monthlyValues.push({y,m,value:total,assetVals:[...assetVals]});
+
+    // TWR: 월 수익률 = (이번 달 평가액 − 이번 달 납입) / 직전 평가액 − 1
+    if(!justInitialized && prevVal > 0) twr *= (total - flow) / prevVal;
+    prevVal = total;
+
+    monthlyValues.push({y,m,value:total,flow,invested,idx:twr,assetVals:[...assetVals],assetRets});
 
     // Rebalance (초기화 직후 달은 스킵 — 미할당 자산 자금 소실 방지)
     if(initialized && !justInitialized && shouldRebal(m, mi) && total>0){
@@ -156,15 +172,16 @@ function runEngine(portfolioRows, assetDataMap, fxMap, settings){
 
   if(!monthlyValues.length) return null;
 
-  // Compute metrics
+  // Compute metrics — 수익률·위험 지표는 모두 TWR 지수(idx) 기준 (납입금이 수익으로 잡히지 않도록)
   const iv = monthlyValues[0].value;
   const fv = monthlyValues[monthlyValues.length-1].value;
+  const twrEnd = monthlyValues[monthlyValues.length-1].idx;
   const yrs = monthlyValues.length / 12;
-  const cagr = yrs > 0 ? (Math.pow(fv/iv, 1/yrs)-1)*100 : 0;
+  const cagr = yrs > 0 ? (Math.pow(twrEnd, 1/yrs)-1)*100 : 0;
 
   const mRets = [];
   for(let i=1; i<monthlyValues.length; i++){
-    mRets.push((monthlyValues[i].value - monthlyValues[i-1].value) / monthlyValues[i-1].value);
+    mRets.push(monthlyValues[i].idx / monthlyValues[i-1].idx - 1);
   }
   const avgR = mRets.reduce((s,v)=>s+v,0)/(mRets.length||1);
   const variance = mRets.reduce((s,v)=>s+(v-avgR)**2,0)/(mRets.length||1);
@@ -180,21 +197,21 @@ function runEngine(portfolioRows, assetDataMap, fxMap, settings){
   const sortino = downDev>0 ? (cagr/100 - rfRate) / (downDev/100) : 0;
 
   // MDD
-  let peak = iv, mdd = 0, mddEnd = null;
+  let peak = monthlyValues[0].idx, mdd = 0, mddEnd = null;
   monthlyValues.forEach(p => {
-    if(p.value>peak) peak=p.value;
-    const dd = (peak-p.value)/peak;
+    if(p.idx>peak) peak=p.idx;
+    const dd = (peak-p.idx)/peak;
     if(dd>mdd){ mdd=dd; mddEnd={y:p.y,m:p.m}; }
   });
 
   // Annual returns: year-end to year-end (중간 누락 월에 강건)
   const yearEndVal = {};
-  monthlyValues.forEach(p => { yearEndVal[p.y] = p.value; });
+  monthlyValues.forEach(p => { yearEndVal[p.y] = p.idx; });
   const sortedYrs = Object.keys(yearEndVal).map(Number).sort((a,b)=>a-b);
   const annualRets = sortedYrs.map((y, i) => {
     const endVal   = yearEndVal[y];
     const startVal = i === 0
-      ? monthlyValues.find(p => p.y === y).value   // 첫 해: 첫 데이터 포인트 기준
+      ? monthlyValues.find(p => p.y === y).idx     // 첫 해: 첫 데이터 포인트 기준
       : yearEndVal[sortedYrs[i-1]];                // 이후: 전년 연말 기준
     return { year: y, ret: (endVal - startVal) / startVal * 100 };
   });
@@ -278,9 +295,31 @@ function runEngine(portfolioRows, assetDataMap, fxMap, settings){
   return {
     monthlyValues, assets, firstDate, cagr, annualVol, sharpe, sortino, mdd, mddEnd,
     annualRets, bestYear, worstYear, arithMean, downDev,
-    totalReturn: (fv-iv)/iv*100, iv, fv, yrs,
+    totalReturn: (twrEnd-1)*100, iv, fv, yrs,
+    initKRW, invested: monthlyValues[monthlyValues.length-1].invested,
+    irr: computeIRR(monthlyValues),
     assetMetrics,
   };
+}
+
+// 금액가중수익률(IRR, 연환산 %) — 납입 시점·금액까지 반영한 투자자 체감 수익률
+// 현금흐름: 매월 납입(flow, 해당 월말 투입) → 마지막 달 평가액 회수
+function computeIRR(monthlyValues){
+  const n = monthlyValues.length - 1;
+  if(n < 1) return null;
+  const fv = monthlyValues[n].value;
+  const npv = r => {
+    let s = fv / Math.pow(1+r, n);
+    monthlyValues.forEach((p,t) => { if(p.flow) s -= p.flow / Math.pow(1+r, t); });
+    return s;
+  };
+  let lo = -0.99, hi = 1;   // 월 수익률 탐색 범위
+  if(npv(lo) * npv(hi) > 0) return null;
+  for(let i=0; i<200; i++){
+    const mid = (lo+hi)/2;
+    if(npv(mid) > 0) lo = mid; else hi = mid;
+  }
+  return (Math.pow(1+(lo+hi)/2, 12) - 1) * 100;
 }
 
 // ── Crisis periods ─────────────────────────────────────────────
@@ -299,16 +338,16 @@ function getCrisisReturn(monthlyValues, crisis){
   const sv = monthlyValues.find(p=>p.y*12+p.m>=sk);
   const ev = [...monthlyValues].reverse().find(p=>p.y*12+p.m<=ek);
   if(!sv||!ev) return null;
-  return (ev.value-sv.value)/sv.value*100;
+  return (ev.idx-sv.idx)/sv.idx*100;   // TWR 기준 — 구간 중 납입 영향 제거
 }
 
-// Rolling returns
+// Rolling returns (TWR 기준)
 function computeRolling(monthlyValues, years){
   const n = years * 12;
   const results = [];
   for(let i=n; i<monthlyValues.length; i++){
-    const sv = monthlyValues[i-n].value;
-    const ev = monthlyValues[i].value;
+    const sv = monthlyValues[i-n].idx;
+    const ev = monthlyValues[i].idx;
     const ret = (Math.pow(ev/sv, 1/years)-1)*100;
     results.push(ret);
   }
