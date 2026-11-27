@@ -176,7 +176,7 @@ function runEngine(portfolioRows, assetDataMap, fxMap, settings){
   const iv = monthlyValues[0].value;
   const fv = monthlyValues[monthlyValues.length-1].value;
   const twrEnd = monthlyValues[monthlyValues.length-1].idx;
-  const yrs = monthlyValues.length / 12;
+  const yrs = (monthlyValues.length - 1) / 12;   // 실제 경과 기간 (첫 달 월말 매수 → 마지막 달 월말 평가)
   const cagr = yrs > 0 ? (Math.pow(twrEnd, 1/yrs)-1)*100 : 0;
 
   const mRets = [];
